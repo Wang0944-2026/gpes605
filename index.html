@@ -507,18 +507,19 @@
         }
 
         class HomeworkItem {
-            constructor(id, subject, content, status = 'editing', timestamp = null) {
+            constructor(id, subject, content, status = 'editing', timestamp = null, fromMemo = null) {
                 this.id = id || `hw_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
                 this.subject = subject || '國語';
                 this.content = content || '';
                 this.status = status;
                 this.timestamp = timestamp || new Date().toISOString();
+                this.fromMemo = fromMemo ? { ...fromMemo } : null;
             }
         }
 
         function cloneHomeworkList(list) {
             if (!Array.isArray(list)) return [];
-            return list.map(hw => new HomeworkItem(hw.id, hw.subject, hw.content, hw.status, hw.timestamp));
+            return list.map(hw => new HomeworkItem(hw.id, hw.subject, hw.content, hw.status, hw.timestamp, hw.fromMemo));
         }
 
         function generateStableId(subject, content, index) {
@@ -1465,6 +1466,7 @@
                             </select>
                         </div>
                         <div class="flex items-center space-x-2 self-end sm:self-auto shrink-0">
+                            ${homework.fromMemo ? `<button type="button" onclick="returnHomeworkToMemo('${escapeHtml(homework.id)}')" class="bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 px-2.5 py-1.5 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap" title="退回待指派備忘錄">↩️ 退回備忘</button>` : ''}
                             <button type="button" onclick="confirmHomework('${escapeHtml(homework.id)}')" class="bg-green-500 hover:bg-green-600 text-white px-4 py-1.5 rounded-lg text-sm sm:text-base font-bold transition-colors ${homework.content.trim() ? '' : 'opacity-50 cursor-not-allowed'}" ${homework.content.trim() ? '' : 'disabled'}>確認</button>
                             <button type="button" onclick="deleteHomework('${escapeHtml(homework.id)}')" class="text-red-500 hover:text-red-700 text-lg sm:text-xl transition-colors p-1" title="刪除">🗑️</button>
                         </div>
@@ -1679,6 +1681,7 @@
                         <div class="text-gray-800 font-medium text-lg sm:text-xl md:text-2xl lg:text-3xl leading-snug break-words">${safeDisplay}</div>
                     </div>
                     <div class="flex items-center space-x-1 sm:space-x-2 ml-2 sm:ml-4 shrink-0" ${editMode ? '' : 'style="display: none;"'}>
+                        ${(editMode && homework.fromMemo) ? `<button type="button" onclick="returnHomeworkToMemo('${escapeHtml(homework.id)}')" class="bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 px-2 py-1 rounded-lg text-xs sm:text-sm font-bold transition-colors whitespace-nowrap mr-0.5" title="退回待指派備忘錄">↩️ <span class="hidden sm:inline">退回</span>備忘</button>` : ''}
                         <button type="button" onclick="editHomework('${escapeHtml(homework.id)}')" class="text-blue-500 hover:text-blue-700 text-xl sm:text-2xl" title="修改">✏️</button>
                         <button type="button" onclick="deleteHomework('${escapeHtml(homework.id)}')" class="text-red-500 hover:text-red-700 text-xl sm:text-2xl" title="刪除">🗑️</button>
                     </div>
@@ -2134,7 +2137,8 @@
                                     return `<div class="border-t border-dashed border-amber-400 my-1 text-[10px] text-amber-700 text-center">不用寫</div>`;
                                 }
                                 const shortSubj = { '國語': '國', '數學': '數', '社會': '社', '自然': '自', '其它': '' }[hw.subject] ?? (hw.subject + ' ');
-                                return `<div class="text-xs text-slate-700 leading-snug break-words"><span class="font-bold text-slate-500">${seq++}.</span> ${escapeHtml(shortSubj + hw.content)}</div>`;
+                                const backBtn = hw.fromMemo ? `<button type="button" onclick="returnHomeworkToMemo('${escapeHtml(hw.id)}', '${k}')" class="text-amber-600 hover:text-amber-800 shrink-0 font-bold" title="退回待指派備忘錄">↩️</button>` : '';
+                                return `<div class="flex items-start justify-between gap-1 text-xs text-slate-700 leading-snug"><span class="break-words min-w-0 flex-1"><span class="font-bold text-slate-500">${seq++}.</span> ${escapeHtml(shortSubj + hw.content)}</span>${backBtn}</div>`;
                             }).join('');
                         }
                     }
@@ -2310,9 +2314,9 @@
             renderMemoList();
         }
 
-        function insertItemToDayList(list, memo) {
+        function insertItemToDayList(list, memo, fromMemoMeta = null) {
             const copy = cloneHomeworkList(list);
-            const hw = new HomeworkItem(null, memo.subject, memo.content, 'confirmed');
+            const hw = new HomeworkItem(null, memo.subject, memo.content, 'confirmed', null, fromMemoMeta);
             const sepIdx = copy.findIndex(isSeparatorItem);
             const firstEditingIdx = copy.findIndex(h => h.status === 'editing');
             if (sepIdx > -1) copy.splice(sepIdx, 0, hw);
@@ -2327,8 +2331,15 @@
             const idx = memos.findIndex(m => m.id === memoId);
             if (idx === -1) return;
             const memo = memos[idx];
+            const fromMeta = {
+                originalId: memo.id,
+                originalIndex: idx,
+                originalSubject: memo.subject,
+                originalContent: memo.content,
+                createdAt: memo.createdAt || new Date().toISOString()
+            };
 
-            homeworkData = insertItemToDayList(homeworkData, memo);
+            homeworkData = insertItemToDayList(homeworkData, memo, fromMeta);
             if (removeAfterMove) {
                 memos.splice(idx, 1);
                 dirtyTeacher = true;
@@ -2399,7 +2410,14 @@
             }
 
             const existingList = getDayItemsForAssistant(targetDateKey) || [];
-            const updatedList = insertItemToDayList(existingList, memo);
+            const fromMeta = {
+                originalId: memo.id,
+                originalIndex: idx,
+                originalSubject: memo.subject,
+                originalContent: memo.content,
+                createdAt: memo.createdAt || new Date().toISOString()
+            };
+            const updatedList = insertItemToDayList(existingList, memo, fromMeta);
 
             if (removeAfterMove) {
                 memos.splice(idx, 1);
@@ -2408,6 +2426,57 @@
             markDateDirty(targetDateKey, updatedList);
             renderMemoList();
             showToast(`已指派至 ${targetDateKey}！`, 'success');
+        }
+
+        function returnHomeworkToMemo(hwId, targetDateKey = null) {
+            if (!editMode) return;
+            const dKey = targetDateKey || dateKeyISO(currentDate);
+            const isCurrDay = dKey === dateKeyISO(currentDate);
+            const sourceList = isCurrDay ? homeworkData : (editedDaysData.get(dKey) || []);
+            const idx = sourceList.findIndex(h => h.id === hwId);
+            if (idx === -1) return;
+
+            const hw = sourceList[idx];
+            if (!hw.fromMemo) return;
+
+            const updatedList = cloneHomeworkList(sourceList);
+            updatedList.splice(idx, 1);
+
+            if (isCurrDay) {
+                homeworkData = updatedList;
+                if (currentlyFocusedInputId === hwId) {
+                    currentlyFocusedInputId = null;
+                    currentlyFocusedCursorPos = null;
+                }
+            }
+
+            if (hw.status === 'confirmed') {
+                markDateDirty(dKey, updatedList);
+            } else {
+                editedDaysData.set(dKey, updatedList);
+                if (isCurrDay) renderAllHomework();
+                if (activeAssistantTab === 'week') renderWeekOverview();
+            }
+
+            const memos = ensureTeacherArrays().memos;
+            const origId = hw.fromMemo.originalId;
+            const reuseOrigId = origId && !memos.some(m => m.id === origId);
+            const restoredSubject = hw.subject || hw.fromMemo.originalSubject || '國語';
+            const restoredContent = (hw.content && hw.content.trim()) ? hw.content.trim() : (hw.fromMemo.originalContent || '');
+            const restoredMemo = {
+                id: reuseOrigId ? origId : ('memo_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5)),
+                subject: restoredSubject,
+                content: restoredContent,
+                createdAt: hw.fromMemo.createdAt || new Date().toISOString()
+            };
+
+            const insertPos = Math.max(0, Math.min(hw.fromMemo.originalIndex ?? 0, memos.length));
+            memos.splice(insertPos, 0, restoredMemo);
+            dirtyTeacher = true;
+            scheduleAutoSave();
+
+            renderMemoList();
+            showToast(`已將「${restoredSubject} ${restoredContent}」退回待指派備忘錄`, 'info');
         }
 
         function showBatchMemoModal() {
@@ -3052,6 +3121,9 @@
                 const cloudResult = await loadFromCloudWithCache(dateKey, false, true);
                 if (dateKeyISO(currentDate) === dateKey) {
                     if (editMode && dirtyHomeworkDates.has(dateKey)) {
+                        homeworkData = cloneHomeworkList(editedDaysData.get(dateKey));
+                    } else if (editMode && editedDaysData.has(dateKey) &&
+                        calculateStableHash(serializeHomeworkList(editedDaysData.get(dateKey))) === cloudResult.hash) {
                         homeworkData = cloneHomeworkList(editedDaysData.get(dateKey));
                     } else {
                         homeworkData = cloneHomeworkList(cloudResult.data);
