@@ -377,7 +377,7 @@
 
         <!-- 版權與低調教師管理入口 -->
         <footer class="mt-8 mb-4 text-center text-gray-400 text-sm font-medium flex items-center justify-center gap-2">
-            <span>大榮老師製作 &copy; 2026 | Version 5.2</span>
+            <span>大榮老師製作 &copy; 2026 | Version 5.3</span>
             <button id="footerEditTrigger" type="button" onclick="openTeacherLogin()" title="教師管理（Ctrl+Shift+E）" aria-label="教師管理" class="opacity-45 hover:opacity-100 transition-opacity p-1 rounded-lg hover:bg-white/60 text-gray-500 text-sm leading-none">
                 🔒
             </button>
@@ -390,7 +390,7 @@
         const CACHE_CONFIG = {
             TTL: 12 * 60 * 60 * 1000,
             CLASS_ID: '605',
-            VERSION: '5.2.0',
+            VERSION: '5.3.0',
             BACKGROUND_UPDATE_INTERVAL: 30000,
             BACKGROUND_UPDATE_ENABLED: true
         };
@@ -428,16 +428,22 @@
         const homeworkVersions = new Map();    // dateKey -> serverVersion
         const editedDaysData = new Map();      // dateKey -> HomeworkItem[] (編輯期間各日狀態)
         const dirtyHomeworkDates = new Set();  // 需要同步至雲端的已確認日期
+        const homeworkDirtyRev = new Map();    // dateKey -> 最後變更序號
+        const homeworkSavedRev = new Map();    // dateKey -> 已成功寫入雲端序號
         const inflightRequests = new Map();
 
         let globalConfig = { marqueeSpeed: 200 };
         let globalEvents = [];
         let globalVersion = '';
         let dirtyGlobal = false;
+        let globalDirtyRev = 0;
+        let globalSavedRev = 0;
 
         let teacherData = { memos: [], phrases: cloneList(DEFAULT_PHRASES) };
         let teacherVersion = '';
         let dirtyTeacher = false;
+        let teacherDirtyRev = 0;
+        let teacherSavedRev = 0;
 
         // UI 狀態
         let historyDaysCount = 3;
@@ -459,10 +465,30 @@
         // 自動存檔控制
         let autoSaveTimer = null;
         let isAutoSaving = false;
+        let activeSavePromise = null;
+        let isExitingEditMode = false;
         let syncStatusState = 'synced'; // 'synced' | 'pending' | 'saving' | 'error' | 'conflict'
         let lastSavedTimeLabel = '';
         let conflictModalOpen = false;
         let reauthModalOpen = false;
+
+        // 月曆選擇器視圖年月
+        let datePickerViewYear = null;
+        let datePickerViewMonth = null;
+
+        function getOrCreateClientId() {
+            const key = 'gpes605_client_id';
+            try {
+                let cid = localStorage.getItem(key);
+                if (!cid || !/^[a-zA-Z0-9_-]{6,64}$/.test(cid)) {
+                    cid = 'cid_' + Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 8);
+                    localStorage.setItem(key, cid);
+                }
+                return cid;
+            } catch (e) {
+                return 'cid_mem_' + Math.random().toString(36).substr(2, 8);
+            }
+        }
 
         // ==========================================
         // 安全與格式化工具
@@ -726,6 +752,7 @@
             const key = dateKeyISO(currentDate);
             editedDaysData.set(key, cloneHomeworkList(homeworkData));
             dirtyHomeworkDates.add(key);
+            homeworkDirtyRev.set(key, (homeworkDirtyRev.get(key) || 0) + 1);
             renderPendingEditsBar();
             scheduleAutoSave(syncNow ? 50 : 2000);
         }
@@ -734,6 +761,7 @@
             if (!editMode) return;
             editedDaysData.set(dateKey, cloneHomeworkList(itemsList));
             dirtyHomeworkDates.add(dateKey);
+            homeworkDirtyRev.set(dateKey, (homeworkDirtyRev.get(dateKey) || 0) + 1);
             if (dateKey === dateKeyISO(currentDate)) {
                 homeworkData = cloneHomeworkList(itemsList);
                 renderAllHomework();
@@ -741,6 +769,30 @@
             renderPendingEditsBar();
             if (activeAssistantTab === 'week') renderWeekOverview();
             scheduleAutoSave(syncNow ? 50 : 2000);
+        }
+
+        function markGlobalDirty(syncNow = false) {
+            dirtyGlobal = true;
+            globalDirtyRev++;
+            if (editMode) scheduleAutoSave(syncNow ? 50 : 2000);
+        }
+
+        function markTeacherDirty(syncNow = false) {
+            dirtyTeacher = true;
+            teacherDirtyRev++;
+            if (editMode) scheduleAutoSave(syncNow ? 50 : 2000);
+        }
+
+        function clearAllDirtyState() {
+            dirtyHomeworkDates.clear();
+            homeworkDirtyRev.clear();
+            homeworkSavedRev.clear();
+            dirtyGlobal = false;
+            globalDirtyRev = 0;
+            globalSavedRev = 0;
+            dirtyTeacher = false;
+            teacherDirtyRev = 0;
+            teacherSavedRev = 0;
         }
 
         async function postAction(action, payloadObj = {}) {
@@ -765,15 +817,13 @@
             return JSON.parse(text);
         }
 
-        async function flushAutoSave(isManual = false, forceFlags = {}) {
-            clearTimeout(autoSaveTimer);
+        async function runSingleSavePass(isManual = false, forceFlags = {}) {
             if (!editMode || !sessionToken) return { success: true };
             if (conflictModalOpen || reauthModalOpen) return { success: false, paused: true };
             if (!hasAnyDirtyChanges()) {
                 updateSyncBadge('synced');
                 return { success: true };
             }
-            if (isAutoSaving) return { success: false, busy: true };
 
             isAutoSaving = true;
             updateSyncBadge('saving');
@@ -784,6 +834,7 @@
                     const keysToSave = Array.from(dirtyHomeworkDates);
                     if (keysToSave.length === 1) {
                         const dKey = keysToSave[0];
+                        const sentRev = homeworkDirtyRev.get(dKey) || 0;
                         const list = editedDaysData.get(dKey) || (dKey === dateKeyISO(currentDate) ? homeworkData : []);
                         const payloadArr = serializeHomeworkList(list);
                         const res = await postAction('save', {
@@ -814,11 +865,16 @@
 
                         const norm = normalizeHomeworkData(payloadArr);
                         writeToCache(dKey, norm, calculateStableHash(payloadArr), res.version || '');
-                        dirtyHomeworkDates.delete(dKey);
+                        homeworkSavedRev.set(dKey, sentRev);
+                        if ((homeworkDirtyRev.get(dKey) || 0) === sentRev) {
+                            dirtyHomeworkDates.delete(dKey);
+                        }
                     } else {
                         const batchPayload = {};
                         const expectedVersions = {};
+                        const sentRevs = {};
                         keysToSave.forEach(k => {
+                            sentRevs[k] = homeworkDirtyRev.get(k) || 0;
                             const list = editedDaysData.get(k) || (k === dateKeyISO(currentDate) ? homeworkData : []);
                             batchPayload[k] = serializeHomeworkList(list);
                             expectedVersions[k] = homeworkVersions.get(k) || '';
@@ -854,7 +910,10 @@
                         keysToSave.forEach(k => {
                             const payloadArr = batchPayload[k];
                             writeToCache(k, normalizeHomeworkData(payloadArr), calculateStableHash(payloadArr), newVers[k] || '');
-                            dirtyHomeworkDates.delete(k);
+                            homeworkSavedRev.set(k, sentRevs[k]);
+                            if ((homeworkDirtyRev.get(k) || 0) === sentRevs[k]) {
+                                dirtyHomeworkDates.delete(k);
+                            }
                         });
                     }
                     renderPendingEditsBar();
@@ -862,7 +921,8 @@
 
                 // 2. 儲存全域跑馬燈設定
                 if (dirtyGlobal) {
-                    const globalPayload = { events: globalEvents, config: { marqueeSpeed: globalConfig.marqueeSpeed } };
+                    const sentGlobalRev = globalDirtyRev;
+                    const globalPayload = { events: cloneList(globalEvents), config: { marqueeSpeed: globalConfig.marqueeSpeed } };
                     const res = await postAction('saveGlobal', {
                         data: JSON.stringify(globalPayload),
                         expectedVersion: globalVersion || '',
@@ -885,13 +945,16 @@
                         throw new Error(res.error || '跑馬燈設定儲存失敗');
                     }
                     globalVersion = res.version || globalVersion;
-                    dirtyGlobal = false;
+                    globalSavedRev = sentGlobalRev;
+                    if (globalDirtyRev === sentGlobalRev) dirtyGlobal = false;
                 }
 
                 // 3. 儲存教師私有設定（備忘錄 + 常用片語）
                 if (dirtyTeacher) {
+                    const sentTeacherRev = teacherDirtyRev;
+                    const teacherSnapshot = cloneList(teacherData);
                     const res = await postAction('saveTeacherData', {
-                        data: JSON.stringify(teacherData),
+                        data: JSON.stringify(teacherSnapshot),
                         expectedVersion: teacherVersion || '',
                         force: forceFlags._teacherForce ? 'true' : 'false'
                     });
@@ -903,7 +966,7 @@
                         if (res.code === 'CONFLICT') {
                             showConflictModal([{
                                 kind: 'teacher',
-                                localData: cloneList(teacherData),
+                                localData: teacherSnapshot,
                                 serverData: res.serverData || { memos: [], phrases: DEFAULT_PHRASES },
                                 serverVersion: res.serverVersion || ''
                             }]);
@@ -912,13 +975,18 @@
                         throw new Error(res.error || '備忘錄設定儲存失敗');
                     }
                     teacherVersion = res.version || teacherVersion;
-                    dirtyTeacher = false;
+                    teacherSavedRev = sentTeacherRev;
+                    if (teacherDirtyRev === sentTeacherRev) dirtyTeacher = false;
                 }
 
-                const now = new Date();
-                lastSavedTimeLabel = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-                updateSyncBadge('synced');
-                if (isManual) showToast('所有變更已同步至雲端！', 'success');
+                if (!hasAnyDirtyChanges()) {
+                    const now = new Date();
+                    lastSavedTimeLabel = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+                    updateSyncBadge('synced');
+                    if (isManual) showToast('所有變更已同步至雲端！', 'success');
+                } else {
+                    updateSyncBadge('pending');
+                }
                 return { success: true };
             } catch (err) {
                 console.warn('自動存檔失敗:', err);
@@ -928,6 +996,38 @@
             } finally {
                 isAutoSaving = false;
             }
+        }
+
+        async function flushAutoSave(isManual = false, forceFlags = {}) {
+            clearTimeout(autoSaveTimer);
+
+            if (activeSavePromise) {
+                const prevRes = await activeSavePromise;
+                if (prevRes && (prevRes.conflict || prevRes.unauthorized || prevRes.paused)) {
+                    return prevRes;
+                }
+            }
+
+            let lastResult = { success: true };
+            while (editMode && sessionToken && !conflictModalOpen && !reauthModalOpen && hasAnyDirtyChanges()) {
+                const p = runSingleSavePass(isManual, forceFlags);
+                activeSavePromise = p;
+                try {
+                    lastResult = await p;
+                } finally {
+                    if (activeSavePromise === p) activeSavePromise = null;
+                }
+                if (!lastResult || !lastResult.success) {
+                    return lastResult;
+                }
+                isManual = false; // 僅第一輪提示 toast
+                forceFlags = {};
+            }
+
+            if (!hasAnyDirtyChanges() && editMode) {
+                updateSyncBadge('synced');
+            }
+            return lastResult;
         }
 
         // ==========================================
@@ -1108,7 +1208,7 @@
                 errBox.classList.add('hidden');
 
                 try {
-                    const res = await postAction('login', { password: pw });
+                    const res = await postAction('login', { password: pw, clientId: getOrCreateClientId() });
                     if (!res.success) {
                         errBox.textContent = res.error || '驗證失敗';
                         errBox.classList.remove('hidden');
@@ -1132,9 +1232,7 @@
                     if (res.teacherData) applyTeacherData(res.teacherData, res.teacherVersion || '');
 
                     editMode = true;
-                    dirtyHomeworkDates.clear();
-                    dirtyGlobal = false;
-                    dirtyTeacher = false;
+                    clearAllDirtyState();
                     editedDaysData.clear();
                     editedDaysData.set(dateKeyISO(currentDate), cloneHomeworkList(homeworkData));
 
@@ -1163,6 +1261,9 @@
         }
 
         async function exitEditMode() {
+            if (isExitingEditMode) return;
+            isExitingEditMode = true;
+
             const btn = document.getElementById('exitEditBtn');
             const setBusy = (busy) => {
                 if (!btn) return;
@@ -1171,16 +1272,17 @@
                 btn.querySelector('[data-role="spinner"]').classList.toggle('hidden', !busy);
             };
 
-            // 若還有打字中的草稿，自動轉為確認並排入同步
-            autoConfirmCurrentEditingItems();
-
             setBusy(true);
             try {
-                if (hasAnyDirtyChanges()) {
+                // 若還有打字中的草稿，先轉為確認並排入同步
+                autoConfirmCurrentEditingItems();
+                clearTimeout(autoSaveTimer);
+
+                // 等待任何正在進行中的自動儲存 + 補齊所有尚未送出或剛新增的變更
+                while (activeSavePromise || hasAnyDirtyChanges()) {
                     const saveRes = await flushAutoSave(false);
-                    if (!saveRes.success) {
-                        setBusy(false);
-                        if (!saveRes.conflict && !saveRes.unauthorized) {
+                    if (!saveRes || !saveRes.success) {
+                        if (!saveRes?.conflict && !saveRes?.unauthorized) {
                             showToast('仍有變更尚未存上雲端，請先處理後再退出編輯', 'warning');
                         }
                         return;
@@ -1195,23 +1297,22 @@
                         console.warn('logout 呼叫失敗:', e);
                     }
                 }
+
+                sessionToken = null;
+                editMode = false;
+                clearTimeout(autoSaveTimer);
+                clearAllDirtyState();
+                editedDaysData.clear();
+                teacherData = { memos: [], phrases: cloneList(DEFAULT_PHRASES) };
+                teacherVersion = '';
+
+                updateEditModeUI();
+                showToast('已儲存並安全登出編輯模式', 'success');
+                setTimeout(() => manualRefresh(true), 400);
             } finally {
                 setBusy(false);
+                isExitingEditMode = false;
             }
-
-            sessionToken = null;
-            editMode = false;
-            clearTimeout(autoSaveTimer);
-            dirtyHomeworkDates.clear();
-            dirtyGlobal = false;
-            dirtyTeacher = false;
-            editedDaysData.clear();
-            teacherData = { memos: [], phrases: cloneList(DEFAULT_PHRASES) };
-            teacherVersion = '';
-
-            updateEditModeUI();
-            showToast('已儲存並安全登出編輯模式', 'success');
-            setTimeout(() => manualRefresh(true), 400);
         }
 
         function showChangePasswordDialog() {
@@ -2271,10 +2372,9 @@
                 return compareMemoWithinSameType(a, b);
             });
 
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty(true);
             renderMemoList();
-            showToast('已依作業類型與頁數自動排序！', 'success');
+            showToast('已依作業類型與頁數自動排序並儲存！', 'success');
         }
         function ensureTeacherArrays() {
             if (!teacherData) teacherData = { memos: [], phrases: cloneList(DEFAULT_PHRASES) };
@@ -2323,7 +2423,7 @@
                 return;
             }
 
-            const canDrag = memoFilterSubject === '全部';
+            const canDrag = true;
             listEl.innerHTML = visible.map(m => {
                 const isEditing = editingMemoId === m.id;
                 if (isEditing) {
@@ -2391,8 +2491,7 @@
                 memo.content = newContent;
                 memos.splice(idx, 1);
                 insertMemoAutoSorted(memos, memo);
-                dirtyTeacher = true;
-                scheduleAutoSave();
+                markTeacherDirty();
             }
             editingMemoId = null;
             renderMemoList();
@@ -2412,16 +2511,14 @@
                 createdAt: new Date().toISOString()
             });
             if (contEl) contEl.value = '';
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
             renderMemoList();
             showToast('已加入待指派備忘錄（自動排序）', 'success');
         }
 
         function deleteMemoItem(memoId) {
             ensureTeacherArrays().memos = ensureTeacherArrays().memos.filter(m => m.id !== memoId);
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
             renderMemoList();
         }
 
@@ -2453,7 +2550,7 @@
             homeworkData = insertItemToDayList(homeworkData, memo, fromMeta);
             if (removeAfterMove) {
                 memos.splice(idx, 1);
-                dirtyTeacher = true;
+                markTeacherDirty();
             }
             markCurrentDateDirty();
             renderMemoList();
@@ -2532,7 +2629,7 @@
 
             if (removeAfterMove) {
                 memos.splice(idx, 1);
-                dirtyTeacher = true;
+                markTeacherDirty();
             }
             markDateDirty(targetDateKey, updatedList);
             renderMemoList();
@@ -2582,8 +2679,7 @@
             };
 
             insertMemoAutoSorted(memos, restoredMemo);
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
 
             renderMemoList();
             showToast(`已將「${restoredSubject} ${restoredContent}」退回待指派備忘錄`, 'info');
@@ -2650,25 +2746,37 @@
             });
 
             document.querySelector('.batch-memo-overlay')?.remove();
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
             renderMemoList();
             showToast(`已批次匯入 ${lines.length} 筆備忘項目！`, 'success');
         }
 
-        // 備忘錄拖拽排序（桌面 + 觸控）
+        // 備忘錄拖拽排序（桌面 + 觸控，支援全部與單一科目篩選）
         let draggedMemoEl = null, touchMemoEl = null;
         function syncMemoOrderFromDOM() {
             const listEl = document.getElementById('memoItemsList');
-            if (!listEl || memoFilterSubject !== '全部') return;
-            const ids = [...listEl.querySelectorAll('.memo-sortable-item')].map(el => el.dataset.memoId);
-            const map = new Map(ensureTeacherArrays().memos.map(m => [m.id, m]));
-            const next = [];
-            ids.forEach(id => { if (map.has(id)) { next.push(map.get(id)); map.delete(id); } });
-            map.forEach(v => next.push(v));
-            teacherData.memos = next;
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            if (!listEl) return;
+            const domIds = [...listEl.querySelectorAll('.memo-sortable-item')].map(el => el.dataset.memoId);
+            if (domIds.length === 0) return;
+
+            const memos = ensureTeacherArrays().memos;
+            const map = new Map(memos.map(m => [m.id, m]));
+            if (memoFilterSubject === '全部') {
+                const next = [];
+                domIds.forEach(id => { if (map.has(id)) { next.push(map.get(id)); map.delete(id); } });
+                map.forEach(v => next.push(v));
+                teacherData.memos = next;
+            } else {
+                const domSet = new Set(domIds);
+                const reorderedSubj = [];
+                domIds.forEach(id => { if (map.has(id)) reorderedSubj.push(map.get(id)); });
+                memos.forEach(m => {
+                    if (m.subject === memoFilterSubject && !domSet.has(m.id)) reorderedSubj.push(m);
+                });
+                let ptr = 0;
+                teacherData.memos = memos.map(m => (m.subject === memoFilterSubject ? reorderedSubj[ptr++] : m));
+            }
+            markTeacherDirty();
         }
 
         function setupMemoDragEvents(listEl) {
@@ -2769,16 +2877,14 @@
                 subject: subj,
                 text: text
             });
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
             if (window._rerenderPhraseModal) window._rerenderPhraseModal();
             renderAllHomework();
         }
 
         function deletePhrase(id) {
             ensureTeacherArrays().phrases = teacherData.phrases.filter(p => p.id !== id);
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
             if (window._rerenderPhraseModal) window._rerenderPhraseModal();
             renderAllHomework();
         }
@@ -2789,16 +2895,14 @@
             if (target < 0 || target >= arr.length) return;
             const [item] = arr.splice(idx, 1);
             arr.splice(target, 0, item);
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
             if (window._rerenderPhraseModal) window._rerenderPhraseModal();
             renderAllHomework();
         }
 
         function resetDefaultPhrases() {
             teacherData.phrases = cloneList(DEFAULT_PHRASES);
-            dirtyTeacher = true;
-            scheduleAutoSave();
+            markTeacherDirty();
             if (window._rerenderPhraseModal) window._rerenderPhraseModal();
             renderAllHomework();
             showToast('已恢復預設常用片語', 'info');
@@ -2904,8 +3008,7 @@
             if (expiredCount === 0) return;
             if (!confirm(`確定要清空 ${expiredCount} 筆已結束的活動嗎？清空後會自動同步至雲端。`)) return;
             globalEvents = globalEvents.filter(ev => !isEventExpired(ev));
-            dirtyGlobal = true;
-            scheduleAutoSave();
+            markGlobalDirty();
             renderGlobalEventsEditor();
             updateCountdown(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate()).getTime());
             renderAllHomework();
@@ -2991,8 +3094,7 @@
             activeIds.forEach(id => { if (map.has(id)) { next.push(map.get(id)); map.delete(id); } });
             map.forEach(v => next.push(v)); // 保留已過期活動在後方
             globalEvents = next;
-            dirtyGlobal = true;
-            scheduleAutoSave();
+            markGlobalDirty();
             updateCountdown(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate()).getTime());
             renderAllHomework();
             if (activeAssistantTab === 'week') renderWeekOverview();
@@ -3041,8 +3143,7 @@
         function updateMarqueeSpeed(val) {
             globalConfig.marqueeSpeed = parseInt(val, 10) || 200;
             document.getElementById('speedValueDisplay').textContent = globalConfig.marqueeSpeed + 's';
-            dirtyGlobal = true;
-            scheduleAutoSave();
+            markGlobalDirty();
             updateCountdown(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate()).getTime());
             renderAllHomework();
             if (activeAssistantTab === 'week') renderWeekOverview();
@@ -3073,8 +3174,7 @@
                     renderGlobalEventsEditor();
                 }
             }
-            dirtyGlobal = true;
-            scheduleAutoSave();
+            markGlobalDirty();
             updateCountdown(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate()).getTime());
             renderAllHomework();
             if (activeAssistantTab === 'week') renderWeekOverview();
@@ -3082,8 +3182,7 @@
 
         function addGlobalEvent() {
             globalEvents.push({ id: 'ev_' + Date.now(), type: 'message', content: '新訊息', enabled: true });
-            dirtyGlobal = true;
-            scheduleAutoSave();
+            markGlobalDirty();
             renderGlobalEventsEditor();
             updateCountdown(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate()).getTime());
             renderAllHomework();
@@ -3092,8 +3191,7 @@
 
         function removeGlobalEvent(id) {
             globalEvents = globalEvents.filter(e => e.id !== id);
-            dirtyGlobal = true;
-            scheduleAutoSave();
+            markGlobalDirty();
             renderGlobalEventsEditor();
             updateCountdown(new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate()).getTime());
             renderAllHomework();
@@ -3455,33 +3553,137 @@
             updateDateDisplay();
         }
 
+        function closeDatePicker() {
+            document.querySelector('.date-picker-overlay')?.remove();
+        }
+
+        function shiftCalendarMonth(delta) {
+            datePickerViewMonth += delta;
+            if (datePickerViewMonth < 0) {
+                datePickerViewMonth = 11;
+                datePickerViewYear -= 1;
+            } else if (datePickerViewMonth > 11) {
+                datePickerViewMonth = 0;
+                datePickerViewYear += 1;
+            }
+            renderCalendarModalBody();
+        }
+
+        function selectDateFromCalendar(dateKey) {
+            const [y, m, d] = dateKey.split('-').map(Number);
+            if (!y || !m || !d) return;
+            const dt = new Date(y, m - 1, d, 12, 0, 0);
+            if (dt.getDay() === 0 || dt.getDay() === 6) return;
+            if (editMode) autoConfirmCurrentEditingItems();
+            currentDate = dt;
+            weekOverviewOffset = 0;
+            closeDatePicker();
+            updateDateDisplay();
+        }
+
+        function selectTodayFromCalendar() {
+            closeDatePicker();
+            today();
+        }
+
+        function renderCalendarModalBody() {
+            const gridEl = document.getElementById('calendarGridBody');
+            const titleEl = document.getElementById('calendarMonthTitle');
+            if (!gridEl || !titleEl) return;
+
+            titleEl.textContent = `${datePickerViewYear} 年 ${datePickerViewMonth + 1} 月`;
+
+            const stripTime = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+            const s1 = stripTime(firstSemesterStart), s2 = stripTime(secondSemesterEnd);
+            const currKey = dateKeyISO(currentDate);
+            const todayKey = getTodayISO();
+
+            const firstWeekday = new Date(datePickerViewYear, datePickerViewMonth, 1).getDay();
+            const daysInMonth = new Date(datePickerViewYear, datePickerViewMonth + 1, 0).getDate();
+
+            const cells = [];
+            for (let i = 0; i < firstWeekday; i++) {
+                cells.push('<div></div>');
+            }
+
+            for (let day = 1; day <= daysInMonth; day++) {
+                const dt = new Date(datePickerViewYear, datePickerViewMonth, day, 12, 0, 0);
+                const k = dateKeyISO(dt);
+                const dow = dt.getDay();
+                const t = stripTime(dt);
+                const isWeekend = (dow === 0 || dow === 6);
+                const outOfRange = (t < s1 || t > s2);
+                const isDisabled = isWeekend || outOfRange;
+                const isSelected = k === currKey;
+                const isToday = k === todayKey;
+                const holidays = getHolidayEventsForDate(k);
+                const isHoliday = holidays.length > 0;
+
+                const dayData = editedDaysData.has(k) ? editedDaysData.get(k) : getFromCache(k)?.data;
+                const hasHw = Array.isArray(dayData) && dayData.some(hw => !isSeparatorItem(hw) && hw.content && hw.content.trim());
+
+                let cls = 'relative flex flex-col items-center justify-center h-11 rounded-xl text-sm font-bold transition-all ';
+                if (isDisabled) {
+                    cls += 'text-slate-300 bg-slate-50/50 cursor-not-allowed';
+                } else if (isSelected) {
+                    cls += 'bg-indigo-600 text-white shadow-md cursor-pointer ring-2 ring-indigo-300';
+                } else if (isHoliday) {
+                    cls += 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 cursor-pointer';
+                } else if (isToday) {
+                    cls += 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-2 border-emerald-400 cursor-pointer';
+                } else {
+                    cls += 'bg-white hover:bg-indigo-50 text-slate-700 border border-slate-100 hover:border-indigo-300 cursor-pointer';
+                }
+
+                const dotHtml = !isDisabled && (isHoliday || hasHw)
+                    ? `<span class="text-[9px] leading-none mt-0.5 ${isSelected ? 'text-indigo-100' : (isHoliday ? 'text-rose-500' : 'text-emerald-500')}">${isHoliday ? '假' : '●'}</span>`
+                    : `<span class="text-[9px] leading-none mt-0.5 opacity-0">·</span>`;
+
+                const clickAttr = isDisabled ? '' : `onclick="selectDateFromCalendar('${k}')"`;
+                const titleAttr = isHoliday ? `title="${escapeHtml(holidays.map(h => h.name).join('、'))}"` : '';
+
+                cells.push(`<button type="button" ${isDisabled ? 'disabled' : ''} ${clickAttr} ${titleAttr} class="${cls}"><span>${day}</span>${dotHtml}</button>`);
+            }
+
+            gridEl.innerHTML = cells.join('');
+        }
+
         function showDatePicker() {
+            closeDatePicker();
+            datePickerViewYear = currentDate.getFullYear();
+            datePickerViewMonth = currentDate.getMonth();
+
             const overlay = document.createElement('div');
             overlay.className = 'modal-overlay date-picker-overlay';
-            overlay.onclick = e => { if (e.target === overlay) overlay.remove(); };
+            overlay.onclick = e => { if (e.target === overlay) closeDatePicker(); };
             overlay.innerHTML = `
-                <div class="bg-white rounded-2xl p-6 shadow-2xl max-w-sm w-full text-center">
-                    <h3 class="text-xl font-bold mb-4">📅 選擇日期</h3>
-                    <input type="date" id="datePickerInput" class="w-full p-3 border-2 border-gray-200 rounded-xl text-center text-base mb-4 outline-none focus:border-indigo-500" value="${dateKeyISO(currentDate)}" min="${dateKeyISO(firstSemesterStart)}" max="${dateKeyISO(secondSemesterEnd)}">
-                    <div class="flex gap-3">
-                        <button type="button" onclick="this.closest('.date-picker-overlay').remove()" class="flex-1 bg-gray-500 hover:bg-gray-600 text-white py-2 rounded-xl font-medium">取消</button>
-                        <button type="button" onclick="confirmDatePicker()" class="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white py-2 rounded-xl font-bold">確認</button>
+                <div class="bg-white rounded-2xl p-4 sm:p-5 shadow-2xl max-w-sm w-full">
+                    <div class="flex items-center justify-between mb-3">
+                        <button type="button" onclick="shiftCalendarMonth(-1)" class="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold" title="上個月">⬅️</button>
+                        <h3 id="calendarMonthTitle" class="text-base sm:text-lg font-bold text-slate-800"></h3>
+                        <button type="button" onclick="shiftCalendarMonth(1)" class="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold" title="下個月">➡️</button>
+                    </div>
+                    <div class="grid grid-cols-7 gap-1 text-center text-xs font-bold mb-1.5">
+                        <div class="text-rose-400 py-1">日</div>
+                        <div class="text-slate-600 py-1">一</div>
+                        <div class="text-slate-600 py-1">二</div>
+                        <div class="text-slate-600 py-1">三</div>
+                        <div class="text-slate-600 py-1">四</div>
+                        <div class="text-slate-600 py-1">五</div>
+                        <div class="text-rose-400 py-1">六</div>
+                    </div>
+                    <div id="calendarGridBody" class="grid grid-cols-7 gap-1 mb-3"></div>
+                    <div class="flex items-center justify-between text-[11px] text-slate-500 px-1 mb-3">
+                        <span>● 有作業　<span class="text-rose-500 font-bold">假</span> 放假／補假</span>
+                        <span>點選日期立即跳轉</span>
+                    </div>
+                    <div class="flex gap-2">
+                        <button type="button" onclick="selectTodayFromCalendar()" class="flex-1 bg-emerald-500 hover:bg-emerald-600 text-white py-2 rounded-xl text-sm font-bold">📅 回到今天</button>
+                        <button type="button" onclick="closeDatePicker()" class="flex-1 bg-slate-500 hover:bg-slate-600 text-white py-2 rounded-xl text-sm font-medium">關閉</button>
                     </div>
                 </div>`;
             document.body.appendChild(overlay);
-        }
-
-        function confirmDatePicker() {
-            const input = document.getElementById('datePickerInput');
-            if (!input?.value) return showToast('請選擇有效日期！', 'warning');
-            const d = new Date(input.value + 'T12:00:00');
-            if (d < firstSemesterStart || d > secondSemesterEnd) return showToast('所選日期超出學期範圍！', 'warning');
-            if (d.getDay() === 0 || d.getDay() === 6) return showToast('週末沒有上課，請選擇平日！', 'warning');
-            if (editMode) autoConfirmCurrentEditingItems();
-            currentDate = d;
-            weekOverviewOffset = 0;
-            document.querySelector('.date-picker-overlay')?.remove();
-            updateDateDisplay();
+            renderCalendarModalBody();
         }
 
         function showQRCode() {
@@ -3536,7 +3738,9 @@
         }
 
         window.addEventListener('keydown', e => {
-            if (e.key && e.key.toLowerCase() === 'e' && e.shiftKey && (e.ctrlKey || e.metaKey)) {
+            if (e.key === 'Escape') {
+                closeDatePicker();
+            } else if (e.key && e.key.toLowerCase() === 'e' && e.shiftKey && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
                 if (!editMode) openTeacherLogin();
             } else if (e.key && e.key.toLowerCase() === 's' && (e.ctrlKey || e.metaKey)) {
