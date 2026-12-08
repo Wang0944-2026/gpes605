@@ -3,6 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
     <title>僑平國小 605 聯絡簿</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <style>
@@ -377,7 +380,7 @@
 
         <!-- 版權與低調教師管理入口 -->
         <footer class="mt-8 mb-4 text-center text-gray-400 text-sm font-medium flex items-center justify-center gap-2">
-            <span>大榮老師製作 &copy; 2026 | Version 5.3</span>
+            <span>大榮老師製作 &copy; 2026 | Version 5.4</span>
             <button id="footerEditTrigger" type="button" onclick="openTeacherLogin()" title="教師管理（Ctrl+Shift+E）" aria-label="教師管理" class="opacity-45 hover:opacity-100 transition-opacity p-1 rounded-lg hover:bg-white/60 text-gray-500 text-sm leading-none">
                 🔒
             </button>
@@ -390,7 +393,7 @@
         const CACHE_CONFIG = {
             TTL: 12 * 60 * 60 * 1000,
             CLASS_ID: '605',
-            VERSION: '5.3.0',
+            VERSION: '5.4.0',
             BACKGROUND_UPDATE_INTERVAL: 30000,
             BACKGROUND_UPDATE_ENABLED: true
         };
@@ -3359,6 +3362,7 @@
         }
 
         async function loadHomeworkWithSWR(dateKey) {
+            checkAppVersionAndReload(false);
             if (editMode && editedDaysData.has(dateKey)) {
                 homeworkData = cloneHomeworkList(editedDaysData.get(dateKey));
                 renderAllHomework();
@@ -3416,6 +3420,9 @@
             homeworkCache.delete(dateKey);
 
             try {
+                const updating = await checkAppVersionAndReload(true);
+                if (updating) return;
+
                 if (currentLoadController) currentLoadController.abort();
                 const cloudResult = await loadFromCloudWithCache(dateKey, false, true);
                 if (dateKeyISO(currentDate) === dateKey) {
@@ -3449,6 +3456,8 @@
             try {
                 await new Promise(r => setTimeout(r, Math.floor(Math.random() * 2500)));
                 if (editMode) return;
+                const updating = await checkAppVersionAndReload(false);
+                if (updating || editMode) return;
                 const dateKey = dateKeyISO(currentDate);
                 const cacheItem = getFromCache(dateKey);
                 const cloudResult = await loadFromCloudWithCache(dateKey, true, true);
@@ -3705,9 +3714,97 @@
         }
 
         // ==========================================
+        // 自動版本檢查與防快取自動更新
+        // ==========================================
+        const VERSION_GUARD_KEY = 'gpes605_auto_reload_guard';
+        let lastVersionCheckAt = 0;
+        let isCheckingVersion = false;
+        let versionUpdatePrompted = '';
+        let isReloadingToNewVersion = false;
+
+        function compareSemver(a, b) {
+            const pa = String(a || '0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+            const pb = String(b || '0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+            const len = Math.max(pa.length, pb.length);
+            for (let i = 0; i < len; i++) {
+                const va = pa[i] || 0;
+                const vb = pb[i] || 0;
+                if (va > vb) return 1;
+                if (va < vb) return -1;
+            }
+            return 0;
+        }
+
+        function cleanVersionQueryParam() {
+            try {
+                const url = new URL(window.location.href);
+                if (url.searchParams.has('_v')) {
+                    url.searchParams.delete('_v');
+                    window.history.replaceState(null, '', url.toString());
+                }
+            } catch (e) {}
+        }
+
+        async function checkAppVersionAndReload(forceCheck = false) {
+            if (isReloadingToNewVersion || isCheckingVersion) return false;
+            const now = Date.now();
+            if (!forceCheck && (now - lastVersionCheckAt) < 15000) return false;
+
+            isCheckingVersion = true;
+            lastVersionCheckAt = now;
+            try {
+                const resp = await fetch(`./version.json?_t=${now}`, { cache: 'no-store' });
+                if (!resp.ok) return false;
+                const info = await resp.json();
+                const remoteVer = info && info.version ? String(info.version).trim() : '';
+                if (!remoteVer || compareSemver(remoteVer, CACHE_CONFIG.VERSION) <= 0) {
+                    return false;
+                }
+
+                const remoteLabel = info.label || `Version ${remoteVer}`;
+                if (editMode) {
+                    if (versionUpdatePrompted !== remoteVer) {
+                        versionUpdatePrompted = remoteVer;
+                        showToast(`發現系統新版（${remoteLabel}），請於退出編輯後自動更新`, 'info');
+                    }
+                    return false;
+                }
+
+                try {
+                    const guardRaw = sessionStorage.getItem(VERSION_GUARD_KEY);
+                    if (guardRaw) {
+                        const guard = JSON.parse(guardRaw);
+                        if (guard && guard.version === remoteVer && (now - guard.at) < 60000) {
+                            return false;
+                        }
+                    }
+                    sessionStorage.setItem(VERSION_GUARD_KEY, JSON.stringify({ version: remoteVer, at: now }));
+                } catch (e) {}
+
+                isReloadingToNewVersion = true;
+                showToast(`🔄 發現聯絡簿新版本（${remoteLabel}），正在自動更新...`, 'info');
+                setTimeout(() => {
+                    try {
+                        const url = new URL(window.location.href);
+                        url.searchParams.set('_v', remoteVer);
+                        window.location.replace(url.toString());
+                    } catch (e) {
+                        window.location.reload();
+                    }
+                }, 900);
+                return true;
+            } catch (e) {
+                return false;
+            } finally {
+                isCheckingVersion = false;
+            }
+        }
+
+        // ==========================================
         // 批次預載與事件綁定
         // ==========================================
         async function prefetchAllData() {
+            checkAppVersionAndReload(true);
             try {
                 const params = new URLSearchParams({ action: 'loadAll', classId: CACHE_CONFIG.CLASS_ID, _t: Date.now() });
                 const response = await fetch(`${APPS_SCRIPT_URL}?${params.toString()}`, { cache: 'no-store' });
@@ -3759,6 +3856,7 @@
         });
 
         window.addEventListener('load', () => {
+            cleanVersionQueryParam();
             currentDate = new Date();
             if (currentDate.getDay() === 0 || currentDate.getDay() === 6) {
                 do {
