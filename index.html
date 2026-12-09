@@ -380,7 +380,7 @@
 
         <!-- 版權與低調教師管理入口 -->
         <footer class="mt-8 mb-4 text-center text-gray-400 text-sm font-medium flex items-center justify-center gap-2">
-            <span>大榮老師製作 &copy; 2026 | Version 5.4</span>
+            <span>大榮老師製作 &copy; 2026 | Version 5.4.1</span>
             <button id="footerEditTrigger" type="button" onclick="openTeacherLogin()" title="教師管理（Ctrl+Shift+E）" aria-label="教師管理" class="opacity-45 hover:opacity-100 transition-opacity p-1 rounded-lg hover:bg-white/60 text-gray-500 text-sm leading-none">
                 🔒
             </button>
@@ -393,7 +393,7 @@
         const CACHE_CONFIG = {
             TTL: 12 * 60 * 60 * 1000,
             CLASS_ID: '605',
-            VERSION: '5.4.0',
+            VERSION: '5.4.1',
             BACKGROUND_UPDATE_INTERVAL: 30000,
             BACKGROUND_UPDATE_ENABLED: true
         };
@@ -434,6 +434,24 @@
         const homeworkDirtyRev = new Map();    // dateKey -> 最後變更序號
         const homeworkSavedRev = new Map();    // dateKey -> 已成功寫入雲端序號
         const inflightRequests = new Map();
+        // dateKey -> 本機成功寫入（或解決衝突）次數；用來判斷讀取回應是否已過時，
+        // 避免「存檔前發出、存檔後才回來」的讀取請求把版本號蓋回舊值而誤判跨裝置衝突
+        const homeworkSaveEpoch = new Map();
+
+        function getSaveEpoch(dateKey) {
+            return homeworkSaveEpoch.get(dateKey) || 0;
+        }
+
+        function bumpSaveEpoch(dateKey) {
+            homeworkSaveEpoch.set(dateKey, getSaveEpoch(dateKey) + 1);
+        }
+
+        // 讀取回應是否可以安全寫入快取/版本號
+        function canApplyLoadedVersion(dateKey, epochAtRequest) {
+            if (getSaveEpoch(dateKey) !== epochAtRequest) return false; // 讀取期間本機已存檔，回應已過時
+            if (editMode && dirtyHomeworkDates.has(dateKey)) return false; // 尚有未同步變更，保留原基準版本
+            return true;
+        }
 
         let globalConfig = { marqueeSpeed: 200 };
         let globalEvents = [];
@@ -820,6 +838,21 @@
             return JSON.parse(text);
         }
 
+        // 比較兩份作業內容（科目＋內容＋順序）是否完全一致
+        function isSameHomeworkContent(localArr, serverRaw) {
+            return calculateStableHash(localArr || []) === calculateStableHash(serverRaw || []);
+        }
+
+        // 記錄某日作業已成功存上雲端（更新快取、版本號、已存序號，並清除 dirty 標記）
+        function markHomeworkSaved(dKey, payloadArr, version, sentRev) {
+            bumpSaveEpoch(dKey);
+            writeToCache(dKey, normalizeHomeworkData(payloadArr), calculateStableHash(payloadArr), version || '');
+            homeworkSavedRev.set(dKey, sentRev);
+            if ((homeworkDirtyRev.get(dKey) || 0) === sentRev) {
+                dirtyHomeworkDates.delete(dKey);
+            }
+        }
+
         async function runSingleSavePass(isManual = false, forceFlags = {}) {
             if (!editMode || !sessionToken) return { success: true };
             if (conflictModalOpen || reauthModalOpen) return { success: false, paused: true };
@@ -854,6 +887,12 @@
                                 return { success: false, unauthorized: true };
                             }
                             if (res.code === 'CONFLICT') {
+                                // 雲端內容與本機完全相同 → 不是真的衝突（多半是自己剛剛的存檔），直接採用雲端版本號
+                                if (isSameHomeworkContent(payloadArr, res.serverData)) {
+                                    markHomeworkSaved(dKey, payloadArr, res.serverVersion || '', sentRev);
+                                    renderPendingEditsBar();
+                                    return { success: true };
+                                }
                                 showConflictModal([{
                                     kind: 'homework',
                                     dateKey: dKey,
@@ -866,12 +905,7 @@
                             throw new Error(res.error || '作業儲存失敗');
                         }
 
-                        const norm = normalizeHomeworkData(payloadArr);
-                        writeToCache(dKey, norm, calculateStableHash(payloadArr), res.version || '');
-                        homeworkSavedRev.set(dKey, sentRev);
-                        if ((homeworkDirtyRev.get(dKey) || 0) === sentRev) {
-                            dirtyHomeworkDates.delete(dKey);
-                        }
+                        markHomeworkSaved(dKey, payloadArr, res.version || '', sentRev);
                     } else {
                         const batchPayload = {};
                         const expectedVersions = {};
@@ -896,14 +930,28 @@
                                 return { success: false, unauthorized: true };
                             }
                             if (res.code === 'CONFLICT' && res.conflicts) {
-                                const items = Object.entries(res.conflicts).map(([k, info]) => ({
-                                    kind: 'homework',
-                                    dateKey: k,
-                                    localData: batchPayload[k] || [],
-                                    serverData: normalizeHomeworkData(info.serverData || []),
-                                    serverVersion: info.serverVersion || ''
-                                }));
-                                showConflictModal(items);
+                                const realConflicts = [];
+                                Object.entries(res.conflicts).forEach(([k, info]) => {
+                                    const localArr = batchPayload[k] || [];
+                                    if (isSameHomeworkContent(localArr, info.serverData)) {
+                                        // 內容一致 → 視為已存檔，採用雲端版本號
+                                        markHomeworkSaved(k, localArr, info.serverVersion || '', sentRevs[k] || 0);
+                                    } else {
+                                        realConflicts.push({
+                                            kind: 'homework',
+                                            dateKey: k,
+                                            localData: localArr,
+                                            serverData: normalizeHomeworkData(info.serverData || []),
+                                            serverVersion: info.serverVersion || ''
+                                        });
+                                    }
+                                });
+                                renderPendingEditsBar();
+                                if (realConflicts.length === 0) {
+                                    // 全部都是假衝突：交由存檔佇列以更新後的版本號重送其餘日期
+                                    return { success: true };
+                                }
+                                showConflictModal(realConflicts);
                                 return { success: false, conflict: true };
                             }
                             throw new Error(res.error || '批次作業儲存失敗');
@@ -911,12 +959,7 @@
 
                         const newVers = res.versions || {};
                         keysToSave.forEach(k => {
-                            const payloadArr = batchPayload[k];
-                            writeToCache(k, normalizeHomeworkData(payloadArr), calculateStableHash(payloadArr), newVers[k] || '');
-                            homeworkSavedRev.set(k, sentRevs[k]);
-                            if ((homeworkDirtyRev.get(k) || 0) === sentRevs[k]) {
-                                dirtyHomeworkDates.delete(k);
-                            }
+                            markHomeworkSaved(k, batchPayload[k], newVers[k] || '', sentRevs[k]);
                         });
                     }
                     renderPendingEditsBar();
@@ -1001,25 +1044,29 @@
             }
         }
 
-        async function flushAutoSave(isManual = false, forceFlags = {}) {
+        // 存檔佇列：所有存檔請求嚴格排隊、一次只送一個。
+        // 舊版在「自動存檔進行中又按下退出編輯」時，兩個呼叫端會同時等待同一個請求，
+        // 結束後各自再送一次，第二個請求帶著已過時的版本號 → 伺服器誤判為跨裝置衝突。
+        let saveQueueTail = Promise.resolve();
+
+        function flushAutoSave(isManual = false, forceFlags = {}) {
             clearTimeout(autoSaveTimer);
+            const run = saveQueueTail.then(() => drainSaveQueue(isManual, forceFlags));
+            const tracked = run.finally(() => {
+                if (activeSavePromise === tracked) activeSavePromise = null;
+            });
+            activeSavePromise = tracked;
+            saveQueueTail = tracked.catch(() => {});
+            return tracked;
+        }
 
-            if (activeSavePromise) {
-                const prevRes = await activeSavePromise;
-                if (prevRes && (prevRes.conflict || prevRes.unauthorized || prevRes.paused)) {
-                    return prevRes;
-                }
-            }
-
+        async function drainSaveQueue(isManual = false, forceFlags = {}) {
             let lastResult = { success: true };
-            while (editMode && sessionToken && !conflictModalOpen && !reauthModalOpen && hasAnyDirtyChanges()) {
-                const p = runSingleSavePass(isManual, forceFlags);
-                activeSavePromise = p;
-                try {
-                    lastResult = await p;
-                } finally {
-                    if (activeSavePromise === p) activeSavePromise = null;
+            while (editMode && sessionToken && hasAnyDirtyChanges()) {
+                if (conflictModalOpen || reauthModalOpen) {
+                    return { success: false, paused: true };
                 }
+                lastResult = await runSingleSavePass(isManual, forceFlags);
                 if (!lastResult || !lastResult.success) {
                     return lastResult;
                 }
@@ -1113,6 +1160,7 @@
                 conflicts.forEach(item => {
                     if (item.kind === 'homework') {
                         const norm = cloneHomeworkList(item.serverData);
+                        bumpSaveEpoch(item.dateKey);
                         writeToCache(item.dateKey, norm, calculateStableHash(serializeHomeworkList(norm)), item.serverVersion);
                         editedDaysData.set(item.dateKey, cloneHomeworkList(norm));
                         dirtyHomeworkDates.delete(item.dateKey);
@@ -1285,7 +1333,7 @@
                 while (activeSavePromise || hasAnyDirtyChanges()) {
                     const saveRes = await flushAutoSave(false);
                     if (!saveRes || !saveRes.success) {
-                        if (!saveRes?.conflict && !saveRes?.unauthorized) {
+                        if (!saveRes?.conflict && !saveRes?.unauthorized && !saveRes?.paused) {
                             showToast('仍有變更尚未存上雲端，請先處理後再退出編輯', 'warning');
                         }
                         return;
@@ -2034,6 +2082,8 @@
             if (missingKeys.length === 0) return;
 
             try {
+                const epochsAtRequest = {};
+                missingKeys.forEach(k => { epochsAtRequest[k] = getSaveEpoch(k); });
                 const params = new URLSearchParams({ action: 'loadBatch', dateKeys: missingKeys.join(','), classId: CACHE_CONFIG.CLASS_ID, _t: Date.now() });
                 const resp = await fetch(`${APPS_SCRIPT_URL}?${params.toString()}`, { cache: 'no-store' });
                 if (resp.ok) {
@@ -2041,6 +2091,7 @@
                     if (resObj && resObj.success && resObj.dataMap) {
                         const verMap = resObj.versionMap || {};
                         for (const k of missingKeys) {
+                            if (!canApplyLoadedVersion(k, epochsAtRequest[k])) continue;
                             const raw = resObj.dataMap[k] || [];
                             const norm = normalizeHomeworkData(raw);
                             writeToCache(k, norm, calculateStableHash(raw), verMap[k] || '');
@@ -3337,6 +3388,7 @@
                     currentLoadController = controller;
                 }
                 try {
+                    const epochAtRequest = getSaveEpoch(dateKey);
                     const params = new URLSearchParams({ action: 'load', dateKey, classId: CACHE_CONFIG.CLASS_ID, _t: Date.now() });
                     const response = await fetch(`${APPS_SCRIPT_URL}?${params.toString()}`, { signal: controller.signal, cache: 'no-store' });
                     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -3347,7 +3399,9 @@
                         const rawData = result.data || [];
                         const normalizedData = normalizeHomeworkData(rawData);
                         const hash = calculateStableHash(rawData);
-                        writeToCache(dateKey, normalizedData, hash, result.version || '');
+                        if (canApplyLoadedVersion(dateKey, epochAtRequest)) {
+                            writeToCache(dateKey, normalizedData, hash, result.version || '');
+                        }
                         return { data: normalizedData, hash, version: result.version || '' };
                     }
                     throw new Error(result.error || '載入失敗');
@@ -3806,6 +3860,7 @@
         async function prefetchAllData() {
             checkAppVersionAndReload(true);
             try {
+                const epochSnapshot = new Map(homeworkSaveEpoch);
                 const params = new URLSearchParams({ action: 'loadAll', classId: CACHE_CONFIG.CLASS_ID, _t: Date.now() });
                 const response = await fetch(`${APPS_SCRIPT_URL}?${params.toString()}`, { cache: 'no-store' });
                 if (!response.ok) throw new Error('Network error');
@@ -3818,6 +3873,7 @@
                     const verMap = result.homeworkVersions || {};
                     if (result.homeworkMap) {
                         Object.keys(result.homeworkMap).forEach(k => {
+                            if (!canApplyLoadedVersion(k, epochSnapshot.get(k) || 0)) return;
                             const raw = result.homeworkMap[k];
                             const norm = normalizeHomeworkData(raw);
                             writeToCache(k, norm, calculateStableHash(raw), verMap[k] || '');
